@@ -1,0 +1,5 @@
+name = "NbpProofs"
+defaultTargets = ["NbpProofs"]
+
+[[lean_lib]]
+name = "NbpProofs"

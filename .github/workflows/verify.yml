@@ -1,0 +1,49 @@
+name: formal-verification
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  tlc-safety:
+    name: TLC safety configs
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - name: Model-check safety + accountability + negative attack test
+        run: ./run.sh MC_main MC_fraud MC_byz3 MC_attack
+        working-directory: spec/bridge/tla
+
+  tlc-liveness:
+    name: TLC liveness config
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - name: Model-check liveness under fairness
+        run: ./run.sh MC_live
+        working-directory: spec/bridge/tla
+
+  lean-proofs:
+    name: Lean 4 theorems
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install elan
+        run: |
+          curl -sSfL https://github.com/leanprover/elan/releases/latest/download/elan-x86_64-unknown-linux-gnu.tar.gz | tar xz
+          ./elan-init -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - name: Build machine-checked proofs
+        run: lake build
+        working-directory: spec/bridge/lean
