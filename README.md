@@ -30,6 +30,7 @@ BLSCT tokens**.
 |---|---|
 | [`docs/bridge/DESIGN.md`](docs/bridge/DESIGN.md) | Full protocol design: guardian registry, finality gadget, peg-in/peg-out, slashing, privacy analysis, precise consensus-change list (C1–C10) mapped to `navio-core` code, parameters |
 | [`docs/bridge/CRYPTO.md`](docs/bridge/CRYPTO.md) | Paper-level cryptographic security arguments (C1–C5) and assumptions |
+| [`docs/bridge/IMPLEMENTATION.md`](docs/bridge/IMPLEMENTATION.md) | Prototype implementation plan: work-package DAG for agents, wire formats & test vectors, regtest parameters, navio-core consensus touchpoints, Solidity contracts, devnet/Ethereum-node tooling (`nbpdev`), e2e scenario matrix, formal-spec conformance |
 | [`spec/bridge/VERIFICATION.md`](spec/bridge/VERIFICATION.md) | What was formally verified, with which tools, and the recorded results |
 | [`spec/bridge/tla/`](spec/bridge/tla) | TLA+ spec of the protocol state machine + 5 TLC model-checking configurations (safety, fraud window, accountability, negative attack test, liveness) |
 | [`spec/bridge/lean/`](spec/bridge/lean) | Lean 4 machine-checked theorems: quorum-intersection accountability (L1), peg conservation (L2), no-honest-slash (L3). Core Lean only, no Mathlib |
