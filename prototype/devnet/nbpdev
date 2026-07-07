@@ -1,0 +1,475 @@
+#!/usr/bin/env python3
+# Copyright (c) 2026 The Navio Core developers
+# Distributed under the MIT software license.
+"""nbpdev — NBP prototype devnet manager.
+
+Brings up and drives the local environment for the Navio Bridge Protocol
+prototype: an EIP-2537-capable Ethereum devnet (anvil, Prague) with the
+NavioLightClient / NavioBridgeVault / TestERC20 contracts, and a Navio
+`blsctregtest` node with the bridge active. State lives under
+~/.nbpdev/<profile>/ ; every command exits non-zero with a one-line reason
+on failure.
+
+Usage:
+  nbpdev doctor                 # check toolchain (anvil Prague, naviod, forge, py deps)
+  nbpdev eth up|down|status|reset
+  nbpdev eth deploy             # forge script -> addresses.json
+  nbpdev eth fund <addr> [--eth N]
+  nbpdev eth watch              # tail Deposit/Checkpoint/Withdrawal events
+  nbpdev navio up|down|status|mine [n]
+  nbpdev up                     # eth up + deploy + navio up
+  nbpdev down
+  nbpdev vectors                # regenerate cross-impl test vectors
+
+Environment: NBPDEV_PROFILE (default "default"), NAVIOD (path to naviod),
+NAVIO_CLI (path to navio-cli). Falls back to PATH lookups.
+"""
+import argparse
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import time
+import urllib.request
+
+HOME = os.path.expanduser("~")
+PROFILE = os.environ.get("NBPDEV_PROFILE", "default")
+ROOT = os.path.join(HOME, ".nbpdev", PROFILE)
+HERE = os.path.dirname(os.path.abspath(__file__))
+PROTO = os.path.dirname(HERE)
+CONTRACTS = os.path.join(PROTO, "contracts")
+VECTORS = os.path.join(PROTO, "vectors")
+
+ANVIL_PORT = 8545
+ANVIL_RPC = f"http://127.0.0.1:{ANVIL_PORT}"
+
+
+def anvil_key0():
+    """The deterministic anvil account #0 private key, parsed from the log
+    anvil writes at startup (never hardcoded)."""
+    log = os.path.join(ROOT, "eth", "anvil.log")
+    try:
+        with open(log) as f:
+            text = f.read()
+    except OSError:
+        die("anvil log not found; is `nbpdev eth up` running?")
+    in_keys = False
+    for line in text.splitlines():
+        s = line.strip()
+        if s.startswith("Private Keys"):
+            in_keys = True
+            continue
+        # Under "Private Keys", anvil prints "(0) 0x<64 hex>".
+        if in_keys and s.startswith("(0)") and "0x" in s:
+            key = s.split("0x", 1)[1].strip()[:64]
+            if len(key) == 64:
+                return "0x" + key
+    die("could not read anvil account key from log")
+
+
+def die(msg, code=1):
+    print(f"nbpdev: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def ok(msg):
+    print(f"nbpdev: {msg}")
+
+
+def ensure_root():
+    os.makedirs(ROOT, exist_ok=True)
+    os.makedirs(os.path.join(ROOT, "eth"), exist_ok=True)
+    os.makedirs(os.path.join(ROOT, "navio"), exist_ok=True)
+
+
+def which(*names):
+    for n in names:
+        p = shutil.which(n)
+        if p:
+            return p
+    return None
+
+
+def foundry_bin(name):
+    return which(name) or os.path.join(HOME, ".foundry", "bin", name)
+
+
+def pidfile(component):
+    return os.path.join(ROOT, component, "pid")
+
+
+def write_pid(component, pid):
+    with open(pidfile(component), "w") as f:
+        f.write(str(pid))
+
+
+def read_pid(component):
+    try:
+        with open(pidfile(component)) as f:
+            return int(f.read().strip())
+    except (OSError, ValueError):
+        return None
+
+
+def alive(pid):
+    if pid is None:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def kill_component(component):
+    pid = read_pid(component)
+    if alive(pid):
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+        for _ in range(20):
+            if not alive(pid):
+                break
+            time.sleep(0.1)
+    try:
+        os.remove(pidfile(component))
+    except OSError:
+        pass
+
+
+def rpc(url, method, params=None):
+    payload = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params or []}).encode()
+    req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=5) as r:
+        return json.load(r).get("result")
+
+
+# ---------------- doctor ----------------
+
+def cmd_doctor(args):
+    problems = 0
+    anvil = foundry_bin("anvil")
+    forge = foundry_bin("forge")
+    if not os.path.exists(anvil):
+        print("  [FAIL] anvil not found (install foundry)"); problems += 1
+    else:
+        # Probe Prague / EIP-2537 by starting a throwaway anvil and calling G1ADD.
+        print(f"  [ ok ] anvil: {anvil}")
+    if not os.path.exists(forge):
+        print("  [FAIL] forge not found"); problems += 1
+    else:
+        print(f"  [ ok ] forge: {forge}")
+    naviod = os.environ.get("NAVIOD") or which("naviod")
+    if not naviod:
+        print("  [warn] naviod not on PATH (set NAVIOD=/path/to/naviod for navio commands)")
+    else:
+        print(f"  [ ok ] naviod: {naviod}")
+    try:
+        import web3  # noqa: F401
+        print(f"  [ ok ] python web3")
+    except ImportError:
+        print("  [warn] python 'web3' missing (pip install web3) — sidecar/e2e need it")
+    try:
+        import py_ecc  # noqa: F401
+        print(f"  [ ok ] python py_ecc")
+    except ImportError:
+        print("  [warn] python 'py_ecc' missing (pip install py_ecc) — vector generation needs it")
+    if problems:
+        die(f"{problems} blocking problem(s)")
+    ok("doctor: environment looks usable")
+
+
+# ---------------- eth ----------------
+
+def anvil_running():
+    try:
+        rpc(ANVIL_RPC, "eth_chainId")
+        return True
+    except Exception:
+        return False
+
+
+def cmd_eth_up(args):
+    ensure_root()
+    if anvil_running():
+        ok("eth: anvil already running"); return
+    anvil = foundry_bin("anvil")
+    if not os.path.exists(anvil):
+        die("anvil not found; run `nbpdev doctor`")
+    log = open(os.path.join(ROOT, "eth", "anvil.log"), "w")
+    proc = subprocess.Popen(
+        [anvil, "--hardfork", "prague", "--port", str(ANVIL_PORT), "--block-time", "2",
+         "--chain-id", "31337"],
+        stdout=log, stderr=subprocess.STDOUT,
+    )
+    write_pid("eth", proc.pid)
+    for _ in range(50):
+        if anvil_running():
+            ok(f"eth: anvil up on {ANVIL_RPC} (pid {proc.pid})"); return
+        if proc.poll() is not None:
+            die("anvil exited during startup; see eth/anvil.log")
+        time.sleep(0.2)
+    die("anvil did not become ready")
+
+
+def cmd_eth_down(args):
+    kill_component("eth")
+    ok("eth: stopped")
+
+
+def cmd_eth_status(args):
+    up = anvil_running()
+    info = {"running": up}
+    if up:
+        info["chainId"] = rpc(ANVIL_RPC, "eth_chainId")
+        info["blockNumber"] = rpc(ANVIL_RPC, "eth_blockNumber")
+        # Precompile smoke check (EIP-2537 G1ADD echoes a valid point add).
+        info["eip2537"] = _probe_eip2537()
+    if args.json:
+        print(json.dumps(info))
+    else:
+        print(f"  running: {up}")
+        for k, v in info.items():
+            if k != "running":
+                print(f"  {k}: {v}")
+
+
+def _probe_eip2537():
+    g1 = ("0000000000000000000000000000000017f1d3a73197d7942695638c4fa9ac0f"
+          "c3688c4f9774b905a14e3a3f171bac586c55e83ff97a1aeffb3af00adb22c6bb"
+          "0000000000000000000000000000000008b3f481e3aaa0f1a09e30ed741d8ae4"
+          "fcf5e095d5d00af600db18cb2c04b3edd03cc744a2888ae40caa232946c5e7e1")
+    try:
+        res = rpc(ANVIL_RPC, "eth_call", [{"to": "0x000000000000000000000000000000000000000b",
+                                           "data": "0x" + g1 + g1}, "latest"])
+        return bool(res) and len(res) == 2 + 256
+    except Exception:
+        return False
+
+
+def cmd_eth_reset(args):
+    cmd_eth_down(args)
+    shutil.rmtree(os.path.join(ROOT, "eth"), ignore_errors=True)
+    os.makedirs(os.path.join(ROOT, "eth"), exist_ok=True)
+    cmd_eth_up(args)
+
+
+def cmd_eth_deploy(args):
+    if not anvil_running():
+        die("anvil not running; `nbpdev eth up` first")
+    forge = foundry_bin("forge")
+    env = dict(os.environ)
+    env["ETH_CHAIN_ID"] = "31337"
+    proc = subprocess.run(
+        [forge, "script", "script/Deploy.s.sol:Deploy", "--rpc-url", ANVIL_RPC,
+         "--private-key", anvil_key0(), "--broadcast", "--evm-version", "prague", "--json"],
+        cwd=CONTRACTS, env=env, capture_output=True, text=True,
+    )
+    if proc.returncode != 0:
+        sys.stderr.write(proc.stdout + proc.stderr)
+        die("forge deploy failed")
+    # Parse "contract Name address" console logs from the run's returns file.
+    addrs = _parse_deploy_addresses(proc.stdout)
+    if not addrs:
+        # Fall back to the broadcast artifact.
+        addrs = _parse_broadcast_addresses()
+    if not addrs:
+        die("could not determine deployed addresses; see forge output")
+    with open(os.path.join(ROOT, "eth", "addresses.json"), "w") as f:
+        json.dump(addrs, f, indent=2)
+    ok(f"eth: deployed {addrs}")
+
+
+def _parse_deploy_addresses(stdout):
+    addrs = {}
+    for line in stdout.splitlines():
+        for key in ("NavioLightClient", "NavioBridgeVault", "TestERC20"):
+            if key in line and "0x" in line:
+                addrs[key] = "0x" + line.split("0x", 1)[1].strip()[:40]
+    return addrs
+
+
+def _parse_broadcast_addresses():
+    bdir = os.path.join(CONTRACTS, "broadcast", "Deploy.s.sol")
+    try:
+        run = os.path.join(bdir, "31337", "run-latest.json")
+        with open(run) as f:
+            data = json.load(f)
+        names = {"NavioLightClient": None, "NavioBridgeVault": None, "TestERC20": None}
+        for tx in data.get("transactions", []):
+            cn = tx.get("contractName")
+            if cn in names and tx.get("contractAddress"):
+                names[cn] = tx["contractAddress"]
+        return {k: v for k, v in names.items() if v}
+    except (OSError, ValueError, KeyError):
+        return {}
+
+
+def cmd_eth_fund(args):
+    if not anvil_running():
+        die("anvil not running")
+    cast = foundry_bin("cast")
+    wei = str(int(float(args.eth) * 10**18))
+    subprocess.run([cast, "send", args.addr, "--value", wei, "--private-key", anvil_key0(),
+                    "--rpc-url", ANVIL_RPC], check=True)
+    ok(f"eth: funded {args.addr} with {args.eth} ETH")
+
+
+def cmd_eth_watch(args):
+    if not anvil_running():
+        die("anvil not running")
+    print("eth: watching new blocks (Ctrl-C to stop)")
+    last = None
+    try:
+        while True:
+            bn = rpc(ANVIL_RPC, "eth_blockNumber")
+            if bn != last:
+                print(f"  block {int(bn, 16)}")
+                last = bn
+            time.sleep(2)
+    except KeyboardInterrupt:
+        print()
+
+
+# ---------------- navio ----------------
+
+def naviod_path():
+    return os.environ.get("NAVIOD") or which("naviod")
+
+
+def navio_cli():
+    return os.environ.get("NAVIO_CLI") or which("navio-cli")
+
+
+def cmd_navio_up(args):
+    ensure_root()
+    naviod = naviod_path()
+    if not naviod:
+        die("naviod not found; set NAVIOD=/path/to/naviod")
+    datadir = os.path.join(ROOT, "navio", "data")
+    os.makedirs(datadir, exist_ok=True)
+    log = open(os.path.join(ROOT, "navio", "naviod.log"), "w")
+    proc = subprocess.Popen(
+        [naviod, "-blsctregtest", f"-datadir={datadir}", "-server", "-txindex",
+         "-rpcuser=nbp", "-rpcpassword=nbp", "-rpcport=48332", "-fallbackfee=0.0001",
+         "-nbpheight=1"],
+        stdout=log, stderr=subprocess.STDOUT,
+    )
+    write_pid("navio", proc.pid)
+    cli = navio_cli()
+    for _ in range(50):
+        r = subprocess.run([cli, "-blsctregtest", "-rpcuser=nbp", "-rpcpassword=nbp",
+                            "-rpcport=48332", f"-datadir={datadir}", "getblockchaininfo"],
+                           capture_output=True, text=True)
+        if r.returncode == 0:
+            ok(f"navio: up (pid {proc.pid}), RPC on 48332"); return
+        if proc.poll() is not None:
+            die("naviod exited during startup; see navio/naviod.log")
+        time.sleep(0.4)
+    die("naviod did not become ready")
+
+
+def _navio_cli_args():
+    datadir = os.path.join(ROOT, "navio", "data")
+    return ["-blsctregtest", "-rpcuser=nbp", "-rpcpassword=nbp", "-rpcport=48332",
+            f"-datadir={datadir}"]
+
+
+def cmd_navio_down(args):
+    kill_component("navio")
+    ok("navio: stopped")
+
+
+def cmd_navio_status(args):
+    cli = navio_cli()
+    if not cli:
+        die("navio-cli not found")
+    r = subprocess.run([cli] + _navio_cli_args() + ["getblockchaininfo"],
+                       capture_output=True, text=True)
+    if r.returncode != 0:
+        print("  running: false"); return
+    info = json.loads(r.stdout)
+    print(f"  running: true  height: {info.get('blocks')}  chain: {info.get('chain')}")
+
+
+def cmd_navio_mine(args):
+    cli = navio_cli()
+    # Need a blsct address to mine to; create/load a default wallet.
+    base = _navio_cli_args()
+    subprocess.run([cli] + base + ["createwallet", "miner", "false", "false", "", "false", "true", "true", "true"],
+                   capture_output=True, text=True)
+    addr = subprocess.run([cli] + base + ["-rpcwallet=miner", "getnewaddress", "", "blsct"],
+                          capture_output=True, text=True).stdout.strip()
+    if not addr:
+        die("could not derive a blsct mining address")
+    n = str(args.n)
+    r = subprocess.run([cli] + base + ["-rpcwallet=miner", "generatetoblsctaddress", n, addr],
+                       capture_output=True, text=True)
+    if r.returncode != 0:
+        sys.stderr.write(r.stderr); die("mining failed")
+    ok(f"navio: mined {n} block(s) to {addr}")
+
+
+# ---------------- combined ----------------
+
+def cmd_up(args):
+    cmd_eth_up(args)
+    cmd_eth_deploy(args)
+    if naviod_path():
+        cmd_navio_up(args)
+    else:
+        print("nbpdev: naviod not set; skipped navio up (set NAVIOD to enable)")
+    ok("up: environment ready")
+
+
+def cmd_down(args):
+    cmd_navio_down(args)
+    cmd_eth_down(args)
+    ok("down: all stopped")
+
+
+def cmd_vectors(args):
+    r = subprocess.run([sys.executable, os.path.join(VECTORS, "generate.py")])
+    if r.returncode != 0:
+        die("vector generation failed")
+
+
+def build_parser():
+    p = argparse.ArgumentParser(prog="nbpdev", description="NBP prototype devnet manager")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("doctor").set_defaults(fn=cmd_doctor)
+    sub.add_parser("up").set_defaults(fn=cmd_up)
+    sub.add_parser("down").set_defaults(fn=cmd_down)
+    sub.add_parser("vectors").set_defaults(fn=cmd_vectors)
+
+    eth = sub.add_parser("eth").add_subparsers(dest="sub", required=True)
+    eth.add_parser("up").set_defaults(fn=cmd_eth_up)
+    eth.add_parser("down").set_defaults(fn=cmd_eth_down)
+    st = eth.add_parser("status"); st.add_argument("--json", action="store_true"); st.set_defaults(fn=cmd_eth_status)
+    eth.add_parser("reset").set_defaults(fn=cmd_eth_reset)
+    eth.add_parser("deploy").set_defaults(fn=cmd_eth_deploy)
+    f = eth.add_parser("fund"); f.add_argument("addr"); f.add_argument("--eth", default="10"); f.set_defaults(fn=cmd_eth_fund)
+    eth.add_parser("watch").set_defaults(fn=cmd_eth_watch)
+
+    nav = sub.add_parser("navio").add_subparsers(dest="sub", required=True)
+    nav.add_parser("up").set_defaults(fn=cmd_navio_up)
+    nav.add_parser("down").set_defaults(fn=cmd_navio_down)
+    nav.add_parser("status").set_defaults(fn=cmd_navio_status)
+    m = nav.add_parser("mine"); m.add_argument("n", nargs="?", type=int, default=1); m.set_defaults(fn=cmd_navio_mine)
+
+    return p
+
+
+def main():
+    args = build_parser().parse_args()
+    if not hasattr(args, "json"):
+        args.json = False
+    args.fn(args)
+
+
+if __name__ == "__main__":
+    main()

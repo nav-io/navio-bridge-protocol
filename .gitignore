@@ -1,0 +1,7 @@
+
+# NBP prototype devnet state
+.nbpdev/
+prototype/contracts/out/
+prototype/contracts/cache/
+prototype/contracts/broadcast/
+prototype/contracts/lib/
